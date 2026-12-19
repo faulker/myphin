@@ -78,6 +78,8 @@ fn Connections(
     let mut show_add = use_signal(|| false);
     let mut syncing = syncing;
     let mut confirm_remove = use_signal(|| None::<String>);
+    let mut updating = use_signal(|| None::<String>);
+    let mut update_token = use_signal(String::new);
     let _ = nonce();
 
     let (conns, accounts) = store()
@@ -144,13 +146,15 @@ fn Connections(
                         let busy = syncing().as_deref() == Some(id.as_str());
                         let any_busy = syncing().is_some();
                         let armed = confirm_remove().as_deref() == Some(id.as_str());
+                        let editing = updating().as_deref() == Some(id.as_str());
+                        let token_field = format!("sf-update-{id}");
                         rsx! {
                             li { class: "card",
                                 div { class: "card-main",
                                     strong { "{c.name}" }
                                     span { class: "hint",
                                         match c.last_sync_at {
-                                            Some(ts) if busy => "Syncing…".to_string(),
+                                            Some(_) if busy => "Syncing…".to_string(),
                                             Some(ts) => format!("Synced {}", relative_time(ts, now)),
                                             None if busy => "Syncing…".to_string(),
                                             None => "Never synced".to_string(),
@@ -191,6 +195,76 @@ fn Connections(
                                         }
                                     }
                                 }
+                                if editing {
+                                    div { class: "form",
+                                        p { class: "hint",
+                                            "New card or account in SimpleFIN Bridge? Create a fresh setup token at "
+                                            a { href: "https://bridge.simplefin.org/simplefin/create", "bridge.simplefin.org" }
+                                            " and paste it here. Accounts, history, and your edits stay."
+                                        }
+                                        div { class: "field",
+                                            label { r#for: "{token_field}", "New setup token" }
+                                            textarea {
+                                                id: "{token_field}",
+                                                value: "{update_token}",
+                                                oninput: move |e| update_token.set(e.value()),
+                                                placeholder: "Paste the token",
+                                                spellcheck: "false",
+                                                autocomplete: "off",
+                                                rows: "3",
+                                            }
+                                        }
+                                        div { class: "row",
+                                            button {
+                                                class: "primary",
+                                                disabled: any_busy,
+                                                onclick: {
+                                                    let id = id.clone();
+                                                    move |_| {
+                                                        let Some(shared) = store() else {
+                                                            push_status(status, "Locked");
+                                                            return;
+                                                        };
+                                                        let tok = update_token.read().trim().to_string();
+                                                        if tok.is_empty() {
+                                                            push_status(status, "Paste a setup token first.");
+                                                            return;
+                                                        }
+                                                        let id = id.clone();
+                                                        syncing.set(Some(id.clone()));
+                                                        push_status(status, "Updating access…");
+                                                        spawn(async move {
+                                                            let worker = shared.clone();
+                                                            let result = tokio::task::spawn_blocking(move || reclaim_and_sync(worker, id, tok))
+                                                                .await
+                                                                .unwrap_or_else(|_| Err("Sync failed.".into()));
+                                                            match result {
+                                                                Ok(msg) => {
+                                                                    let (note, link) = after_sync_phase(shared, syncing).await;
+                                                                    push_maybe_linked(status, format!("{msg}{note}"), link);
+                                                                    update_token.set(String::new());
+                                                                    updating.set(None);
+                                                                }
+                                                                Err(e) => push_status(status, e),
+                                                            }
+                                                            syncing.set(None);
+                                                            super::bump(nonce);
+                                                        });
+                                                    }
+                                                },
+                                                if busy { "Updating…" } else { "Update and sync" }
+                                            }
+                                            button {
+                                                class: "ghost",
+                                                onclick: move |_| {
+                                                    update_token.set(String::new());
+                                                    updating.set(None);
+                                                },
+                                                "Cancel"
+                                            }
+                                        }
+                                    }
+                                }
                                 div { class: "card-actions",
                                     button {
                                         class: "primary",
@@ -201,8 +275,24 @@ fn Connections(
                                         },
                                         if busy { "Syncing…" } else { "Sync now" }
                                     }
+                                    if !editing {
+                                        button {
+                                            class: "ghost",
+                                            disabled: any_busy,
+                                            title: "Paste a new setup token to pick up cards or accounts added in SimpleFIN Bridge.",
+                                            onclick: {
+                                                let id = id.clone();
+                                                move |_| {
+                                                    update_token.set(String::new());
+                                                    confirm_remove.set(None);
+                                                    updating.set(Some(id.clone()));
+                                                }
+                                            },
+                                            "Update access"
+                                        }
+                                    }
                                     if armed {
-                                        span { class: "hint", "Removes its accounts and transactions." }
+                                        span { class: "hint", "Removes its accounts and transactions. To add a new card, use Update access instead." }
                                         button {
                                             class: "danger on",
                                             onclick: {
@@ -1303,6 +1393,34 @@ pub fn start_sync(
         syncing.set(None);
         super::bump(nonce);
     });
+}
+
+/// Claim a new setup token for an existing connection, keep its accounts and history, and sync.
+/// Picks up accounts linked in SimpleFIN Bridge after the old token was made. Same runtime rule
+/// as [`claim_and_sync`].
+fn reclaim_and_sync(store: SharedStore, id: String, token: String) -> Result<String, String> {
+    let transport = ReqwestTransport::new().map_err(|e| e.as_user_message())?;
+    let source = SimpleFinSource;
+    let secrets = source
+        .claim(&token, &transport)
+        .map_err(|e| e.as_user_message())?;
+    let st = store.lock().unwrap();
+    st.replace_connection_secrets(&id, &secrets)
+        .map_err(|e| e.as_user_message())?;
+    drop(secrets);
+    let w = default_history_window();
+    let report = sync_connection(&st, &id, &source, &transport, w.start_date, w.end_date)
+        .map_err(|e| e.as_user_message())?;
+    Ok(format!(
+        "Access updated. {} new, {} updated.{}",
+        report.stats.inserted,
+        report.stats.updated,
+        if report.errors.is_empty() {
+            String::new()
+        } else {
+            format!(" {}", report.errors.join(" "))
+        }
+    ))
 }
 
 /// Re-fetch one connection. Same runtime rule as [`claim_and_sync`].

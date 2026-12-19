@@ -48,5 +48,11 @@ desktop = ["dioxus/desktop"]
 [dev-dependencies]
 tempfile = "3"
 
+# block 0.1.6 (via dioxus-desktop -> cocoa) is unmaintained and trips a future-incompat lint.
+# vendor/block is upstream with one fix (see vendor/block/README.md). Drop this once Dioxus
+# 0.8 (objc2, no cocoa) is stable and adopted.
+[patch.crates-io]
+block = { path = "vendor/block" }
+
 [profile.dev]
 opt-level = 1

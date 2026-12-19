@@ -192,6 +192,24 @@ impl Store {
         Ok(id)
     }
 
+    /// Swap in fresh credentials (from a new setup token) for an existing connection. Accounts,
+    /// transactions, and edits stay, since they are keyed by connection id and the bank's account ids.
+    pub fn replace_connection_secrets(
+        &self,
+        connection_id: &str,
+        secrets: &ConnectionSecrets,
+    ) -> Result<(), Error> {
+        let n = self.conn.execute(
+            "UPDATE connections SET secrets=?2, last_error=NULL WHERE id=?1",
+            params![connection_id, secrets.inner],
+        )?;
+        if n == 0 {
+            return Err(Error::user("That connection is gone."));
+        }
+        self.persist()?;
+        Ok(())
+    }
+
     pub fn connection_secrets(&self, connection_id: &str) -> Result<ConnectionSecrets, Error> {
         let inner: String = self.conn.query_row(
             "SELECT secrets FROM connections WHERE id = ?1",
@@ -1225,6 +1243,49 @@ mod tests {
                 raw: acc_raw.map(String::from),
             }],
         }
+    }
+
+    #[test]
+    fn replacing_secrets_keeps_history_and_adds_new_accounts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "pass").unwrap();
+        let cid = store
+            .add_connection("simplefin", "Demo", &ConnectionSecrets { inner: "old".into() })
+            .unwrap();
+        store
+            .upsert_imported(&cid, &one_txn_set("t1", None, None))
+            .unwrap();
+        let before = store.list_transactions(false, None).unwrap()[0].id.clone();
+
+        store
+            .replace_connection_secrets(&cid, &ConnectionSecrets { inner: "new".into() })
+            .unwrap();
+        assert_eq!(store.connection_secrets(&cid).unwrap().inner, "new");
+
+        // The next sync sees the same account plus a new card; nothing is duplicated.
+        let mut set = one_txn_set("t1", None, None);
+        let mut card = set.accounts[0].clone();
+        card.remote_id = "new-card".into();
+        card.name = "Travel (1234)".into();
+        card.transactions[0].remote_id = "t2".into();
+        set.accounts.push(card);
+        store.upsert_imported(&cid, &set).unwrap();
+
+        let txns = store.list_transactions(false, None).unwrap();
+        assert_eq!(txns.len(), 2);
+        assert!(txns.iter().any(|t| t.id == before));
+        assert_eq!(store.list_accounts().unwrap().len(), 2);
+        assert_eq!(store.list_connections().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn replacing_secrets_on_missing_connection_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "pass").unwrap();
+        let err = store
+            .replace_connection_secrets("nope", &ConnectionSecrets { inner: "x".into() })
+            .unwrap_err();
+        assert_eq!(err.as_user_message(), "That connection is gone.");
     }
 
     #[test]
